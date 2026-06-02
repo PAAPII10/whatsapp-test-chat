@@ -1,36 +1,89 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# WhatsApp Test Chat
 
-## Getting Started
+A simple web chat client for the **WhatsApp Cloud API**, built for testing. Send
+template + free-form messages, receive replies via webhook, see live chat history,
+read receipts, and a typing indicator — all in a WhatsApp-style UI.
 
-First, run the development server:
+Built with **Next.js 16** (App Router), **TypeScript**, **Tailwind CSS v4**, and
+**shadcn/ui**.
+
+## Features
+
+- 💬 Two-way chat — initiate with a template, then free-form within the 24h window
+- 📥 Inbound messages via webhook, stored locally as chat history
+- ⚡ Instant updates over **Server-Sent Events** (no polling lag)
+- ✓✓ Delivery ticks (sent / delivered / read) + unread badges
+- ⌨️ Outgoing typing indicator + read receipts (sent only when you open a chat)
+- 🔁 Forward-looking handlers for **coexistence** `history` backfill and
+  `smb_message_echoes` (Business-App mirrored messages)
+
+## Setup
+
+1. Install deps:
+   ```bash
+   pnpm install
+   ```
+2. Copy the env template and fill in your credentials from the Meta dashboard
+   (**WhatsApp → API Setup**):
+   ```bash
+   cp .env.local.example .env.local
+   ```
+   | Var | Where to find it |
+   |---|---|
+   | `WHATSAPP_TOKEN` | API Setup → temporary token (or a permanent System User token) |
+   | `WHATSAPP_PHONE_NUMBER_ID` | API Setup → Phone number ID |
+   | `WHATSAPP_BUSINESS_ACCOUNT_ID` | API Setup → WhatsApp Business Account ID |
+   | `WEBHOOK_VERIFY_TOKEN` | any string you choose |
+   | `GRAPH_API_VERSION` | e.g. `v21.0` |
+3. Run:
+   ```bash
+   pnpm dev
+   ```
+
+## Receiving messages (webhook)
+
+WhatsApp must reach your server, so expose it with a tunnel:
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+ngrok http 3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+In **WhatsApp → Configuration**:
 
-You can start editing the page by modifying `app/page.js`. The page auto-updates as you edit the file.
+- **Callback URL:** `https://<your-ngrok>.ngrok-free.app/api/webhook`
+- **Verify token:** the value of `WEBHOOK_VERIFY_TOKEN`
+- Click **Manage** → subscribe to the **`messages`** field.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Also subscribe your app to the WhatsApp Business Account (one-time):
 
-## Learn More
+```bash
+curl -X POST "https://graph.facebook.com/v21.0/<WABA_ID>/subscribed_apps?access_token=<TOKEN>"
+```
 
-To learn more about Next.js, take a look at the following resources:
+> ngrok issues a new URL on each restart — update the Callback URL when it changes.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Architecture
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+| Path | Role |
+|---|---|
+| `app/page.tsx` | Chat UI (conversation list, thread, composer, new-chat dialog) |
+| `app/api/webhook/route.ts` | Receives messages, statuses, echoes, history |
+| `app/api/send/route.ts` | Send text + template messages |
+| `app/api/read/route.ts` | Mark a conversation read (sends WhatsApp receipt) |
+| `app/api/typing/route.ts` | Show a typing indicator to the contact |
+| `app/api/events/route.ts` | SSE stream for instant UI updates |
+| `app/api/messages/route.ts` | Read conversations / a thread |
+| `lib/store.ts` | JSON-file message store (swap for a real DB in production) |
+| `lib/whatsapp.ts` | WhatsApp Cloud API wrapper |
+| `lib/events.ts` | In-process pub/sub for SSE |
 
-## Deploy on Vercel
+## Notes & limitations
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **History is stored locally** (`data/messages.json`) — WhatsApp has no API to
+  fetch past chats. The list is built from messages received/sent since the
+  webhook went live. For production, replace `lib/store.ts` with a real database.
+- Customer **profile photos** are not available via the Cloud API (privacy); only
+  the display name is provided.
+- The SSE emitter is in-process — fine for a single server, but a multi-instance
+  deployment needs a shared pub/sub (e.g. Redis).
+- This repo intentionally **does not** commit `.env.local` or `data/`.
