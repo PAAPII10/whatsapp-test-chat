@@ -15,6 +15,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { useDropzone } from "react-dropzone";
+import { Paperclip } from "lucide-react";
 
 // Safety-net poll in case the SSE connection drops; SSE drives instant updates.
 const FALLBACK_POLL_MS = 12000;
@@ -135,6 +137,37 @@ export default function Home() {
     }
   }
 
+  async function uploadFile(file: File) {
+    if (!activeId || !file) return;
+    setSending(true);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append("to", activeId);
+      fd.append("file", file);
+      if (draft.trim()) fd.append("caption", draft.trim());
+      const res = await fetch("/api/send-media", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to send media");
+      setDraft("");
+      setMessages((m) => [...m, data.message]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to send media");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
+    accept: { "image/*": [], "video/*": [] },
+    multiple: false,
+    noClick: true,
+    noKeyboard: true,
+    onDrop: (accepted) => {
+      if (accepted[0]) uploadFile(accepted[0]);
+    },
+  });
+
   const active = conversations.find((c) => c.waId === activeId);
 
   return (
@@ -192,7 +225,7 @@ export default function Home() {
                     )}
                   >
                     {c.lastDirection === "out" ? "You: " : ""}
-                    {c.lastText}
+                    {previewText(c)}
                   </span>
                   {c.unread > 0 && (
                     <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-wa-green px-1.5 text-xs font-semibold text-white">
@@ -216,7 +249,13 @@ export default function Home() {
             </div>
           </div>
         ) : (
-          <>
+          <div {...getRootProps()} className="relative flex flex-1 flex-col">
+            <input {...getInputProps()} />
+            {isDragActive && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-4 border-dashed border-wa-green bg-wa-bg/85 text-lg font-medium text-wa-green">
+                Drop an image or video to send
+              </div>
+            )}
             <header className="flex items-center gap-3 border-b border-wa-border bg-wa-panel px-4 py-3">
               <Avatar className="h-10 w-10">
                 <AvatarFallback className="bg-wa-green text-white">
@@ -231,21 +270,7 @@ export default function Home() {
 
             <div ref={threadRef} className="flex flex-1 flex-col gap-1.5 overflow-y-auto px-4 py-5">
               {messages.map((m) => (
-                <div
-                  key={m.id}
-                  className={cn(
-                    "relative max-w-[65%] rounded-lg py-1.5 pl-2.5 text-sm leading-snug shadow-sm",
-                    m.direction === "out"
-                      ? "self-end bg-wa-bubble pr-[4.5rem]"
-                      : "self-start bg-wa-panel pr-12"
-                  )}
-                >
-                  <span className="whitespace-pre-wrap break-words">{m.text}</span>
-                  <span className="absolute bottom-1 right-2 flex items-center gap-1 whitespace-nowrap text-[10px] text-wa-dim">
-                    {formatTime(m.timestamp)}
-                    {m.direction === "out" && <StatusTicks status={m.status} />}
-                  </span>
-                </div>
+                <MessageBubble key={m.id} m={m} />
               ))}
             </div>
 
@@ -253,7 +278,18 @@ export default function Home() {
               <div className="bg-destructive/20 px-4 py-2 text-sm text-red-300">{error}</div>
             )}
 
-            <footer className="flex gap-2.5 bg-wa-panel px-4 py-3">
+            <footer className="flex items-center gap-2.5 bg-wa-panel px-4 py-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={open}
+                disabled={sending}
+                title="Attach image or video"
+                className="shrink-0 rounded-full text-wa-dim hover:bg-wa-panel2 hover:text-wa-text"
+              >
+                <Paperclip className="h-5 w-5" />
+              </Button>
               <Input
                 value={draft}
                 onChange={(e) => {
@@ -273,7 +309,7 @@ export default function Home() {
                 Send
               </Button>
             </footer>
-          </>
+          </div>
         )}
       </main>
 
@@ -369,6 +405,61 @@ function NewChatModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function previewText(c: Conversation): string {
+  if (c.lastText) return c.lastText;
+  if (c.lastType === "image") return "📷 Photo";
+  if (c.lastType === "video") return "🎥 Video";
+  return "";
+}
+
+function MessageBubble({ m }: { m: Message }) {
+  const isMedia = (m.type === "image" || m.type === "video") && !!m.mediaId;
+  const meta = (
+    <span className="flex items-center gap-1 whitespace-nowrap text-[10px] text-wa-dim">
+      {formatTime(m.timestamp)}
+      {m.direction === "out" && <StatusTicks status={m.status} />}
+    </span>
+  );
+
+  if (isMedia) {
+    return (
+      <div
+        className={cn(
+          "max-w-[300px] overflow-hidden rounded-lg p-1 shadow-sm",
+          m.direction === "out" ? "self-end bg-wa-bubble" : "self-start bg-wa-panel"
+        )}
+      >
+        {m.type === "image" ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={`/api/media/${m.mediaId}`}
+            alt={m.text || "image"}
+            className="max-h-80 w-full rounded-md object-cover"
+          />
+        ) : (
+          <video src={`/api/media/${m.mediaId}`} controls className="max-h-80 w-full rounded-md" />
+        )}
+        {m.text && (
+          <div className="whitespace-pre-wrap break-words px-1.5 pt-1 text-sm">{m.text}</div>
+        )}
+        <div className="flex justify-end px-1.5 pb-0.5 pt-1">{meta}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={cn(
+        "relative max-w-[65%] rounded-lg py-1.5 pl-2.5 text-sm leading-snug shadow-sm",
+        m.direction === "out" ? "self-end bg-wa-bubble pr-[4.5rem]" : "self-start bg-wa-panel pr-12"
+      )}
+    >
+      <span className="whitespace-pre-wrap break-words">{m.text}</span>
+      <span className="absolute bottom-1 right-2">{meta}</span>
+    </div>
   );
 }
 

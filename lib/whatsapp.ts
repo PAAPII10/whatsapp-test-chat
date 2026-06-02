@@ -72,3 +72,67 @@ export async function sendTemplate(
   if (components) template.components = components;
   return postMessage({ to, type: "template", template });
 }
+
+const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+
+/** Resolve a media id to its temporary, auth-protected download URL. */
+export async function resolveMedia(
+  mediaId: string
+): Promise<{ url: string; mime_type: string; file_size?: number }> {
+  const { token } = config();
+  const res = await fetch(`${GRAPH}/${mediaId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(`resolveMedia error (${res.status}): ${data?.error?.message ?? JSON.stringify(data)}`);
+  }
+  return data;
+}
+
+/** Download media bytes from the temporary URL (requires the auth header). */
+export async function downloadMedia(
+  url: string
+): Promise<{ bytes: ArrayBuffer; contentType: string }> {
+  const { token } = config();
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`downloadMedia error (${res.status})`);
+  const contentType = res.headers.get("content-type") ?? "application/octet-stream";
+  const bytes = await res.arrayBuffer();
+  return { bytes, contentType };
+}
+
+/** Upload media to WhatsApp; returns a media id usable in a message. */
+export async function uploadMedia(
+  bytes: ArrayBuffer,
+  mimeType: string,
+  filename: string
+): Promise<string> {
+  const { token, phoneNumberId } = config();
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("type", mimeType);
+  form.append("file", new Blob([bytes], { type: mimeType }), filename);
+  const res = await fetch(`${GRAPH}/${phoneNumberId}/media`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` }, // do NOT set Content-Type — fetch adds the boundary
+    body: form,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(`uploadMedia error (${res.status}): ${data?.error?.message ?? JSON.stringify(data)}`);
+  }
+  return data.id as string;
+}
+
+/** Send an image or video message by media id, with an optional caption. */
+export async function sendMedia(
+  to: string,
+  type: "image" | "video",
+  mediaId: string,
+  caption?: string
+) {
+  const media: Record<string, unknown> = { id: mediaId };
+  if (caption) media.caption = caption;
+  return postMessage({ to, type, [type]: media });
+}

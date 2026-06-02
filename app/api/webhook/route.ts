@@ -28,6 +28,8 @@ interface WAMessage {
     list_reply?: { title: string };
     button_reply?: { title: string };
   };
+  image?: { id: string; mime_type?: string; caption?: string };
+  video?: { id: string; mime_type?: string; caption?: string };
   // Present on history messages during coexistence backfill.
   history_context?: { status?: string; from_me?: boolean };
 }
@@ -67,6 +69,18 @@ function extractText(m: WAMessage): string {
   );
 }
 
+// Pull media (image/video) details + caption from a message, if any.
+function extractMedia(m: WAMessage) {
+  const media = m.image ?? m.video;
+  const isMedia = m.type === "image" || m.type === "video";
+  return {
+    mediaId: media?.id ?? null,
+    mimeType: media?.mime_type ?? null,
+    // For media, the "text" is the caption (often empty); otherwise normal text.
+    text: isMedia ? (media?.caption ?? "") : extractText(m),
+  };
+}
+
 // Incoming events: live messages, status updates, Business-App echoes, and the
 // one-time coexistence history backfill.
 export async function POST(request: Request) {
@@ -81,12 +95,15 @@ export async function POST(request: Request) {
 
         // 1. Live inbound messages from users.
         for (const message of value.messages ?? []) {
+          const media = extractMedia(message);
           await addMessage({
             waId: digits(message.from),
             name: contactName,
             direction: "in",
             type: message.type,
-            text: extractText(message),
+            text: media.text,
+            mediaId: media.mediaId,
+            mimeType: media.mimeType,
             waMessageId: message.id,
             timestamp: message.timestamp ? Number(message.timestamp) * 1000 : Date.now(),
           });
@@ -105,12 +122,15 @@ export async function POST(request: Request) {
         //    number (coexistence). Mirrored to us as outbound.
         for (const echo of value.message_echoes ?? []) {
           const waId = digits(echo.to);
+          const media = extractMedia(echo);
           await addMessage({
             waId,
             name: contactName,
             direction: "out",
             type: echo.type,
-            text: extractText(echo),
+            text: media.text,
+            mediaId: media.mediaId,
+            mimeType: media.mimeType,
             waMessageId: echo.id,
             status: "sent",
             timestamp: echo.timestamp ? Number(echo.timestamp) * 1000 : Date.now(),
@@ -128,13 +148,16 @@ export async function POST(request: Request) {
               const fromMe =
                 m.history_context?.from_me ?? (bizNumber !== "" && fromDigits === bizNumber);
               const waId = fromMe ? digits(m.to) : fromDigits || digits(thread.id);
+              const media = extractMedia(m);
 
               await addMessage({
                 waId,
                 name: contactName,
                 direction: fromMe ? "out" : "in",
                 type: m.type,
-                text: extractText(m),
+                text: media.text,
+                mediaId: media.mediaId,
+                mimeType: media.mimeType,
                 waMessageId: m.id,
                 status: m.history_context?.status?.toLowerCase() ?? (fromMe ? "sent" : "received"),
                 // Historical inbound is already read — don't inflate unread counts.

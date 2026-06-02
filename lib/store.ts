@@ -21,12 +21,16 @@ export interface Message {
   timestamp: number;
   // For inbound messages: has the agent read it on the web yet?
   read: boolean;
+  // Media (image/video) — null for plain text.
+  mediaId: string | null;
+  mimeType: string | null;
 }
 
 export interface Conversation {
   waId: string;
   name: string | null;
   lastText: string;
+  lastType: string;
   lastDirection: Direction;
   timestamp: number;
   unread: number;
@@ -42,6 +46,8 @@ export interface NewMessage {
   name?: string | null;
   timestamp?: number;
   read?: boolean;
+  mediaId?: string | null;
+  mimeType?: string | null;
 }
 
 async function readAll(): Promise<Message[]> {
@@ -80,6 +86,8 @@ export async function addMessage(msg: NewMessage): Promise<Message> {
     timestamp: msg.timestamp ?? Date.now(),
     // Inbound starts unread; outbound is irrelevant (treated as read).
     read: msg.read ?? msg.direction === "out",
+    mediaId: msg.mediaId ?? null,
+    mimeType: msg.mimeType ?? null,
   };
   messages.push(record);
   await writeAll(messages);
@@ -141,6 +149,7 @@ export async function getConversations(): Promise<Conversation[]> {
       waId,
       name: names.get(waId) ?? null,
       lastText: last.text,
+      lastType: last.type,
       lastDirection: last.direction,
       timestamp: last.timestamp,
       unread: unread.get(waId) ?? 0,
