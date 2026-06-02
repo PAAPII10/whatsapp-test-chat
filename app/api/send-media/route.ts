@@ -1,11 +1,11 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import { uploadMedia, sendMedia } from "@/lib/whatsapp";
+import { writeCachedMedia } from "@/lib/media-cache";
+import { ensureWhatsAppMedia } from "@/lib/transcode";
 import { addMessage } from "@/lib/store";
 import { emitChange } from "@/lib/events";
 
-const DIR = path.join(process.cwd(), "data", "media");
-const MAX_BYTES = 16 * 1024 * 1024; // WhatsApp video cap; images are smaller
+const MAX_BYTES = 64 * 1024 * 1024; // input cap (pre-transcode); output checked separately
+const WA_MAX_BYTES = 16 * 1024 * 1024; // WhatsApp video cap
 
 // POST /api/send-media  (multipart form: to, file, caption?)
 export async function POST(request: Request) {
@@ -19,26 +19,41 @@ export async function POST(request: Request) {
       return Response.json({ error: "Missing `to` or `file`" }, { status: 400 });
     }
 
-    const mime = file.type || "application/octet-stream";
-    const kind: "image" | "video" | null = mime.startsWith("image/")
-      ? "image"
-      : mime.startsWith("video/")
-        ? "video"
-        : null;
-    if (!kind) {
+    const origMime = file.type || "application/octet-stream";
+    if (!origMime.startsWith("image/") && !origMime.startsWith("video/")) {
       return Response.json({ error: "Only image or video files are supported" }, { status: 400 });
     }
     if (file.size > MAX_BYTES) {
-      return Response.json({ error: "File too large (max 16 MB)" }, { status: 400 });
+      return Response.json({ error: "File too large (max 64 MB)" }, { status: 400 });
     }
 
-    const bytes = await file.arrayBuffer();
-    const mediaId = await uploadMedia(bytes, mime, file.name || `upload.${kind === "video" ? "mp4" : "jpg"}`);
+    const input = Buffer.from(await file.arrayBuffer());
+
+    // Transcode unsupported formats (.mov -> mp4, .heic -> jpeg) so they send.
+    let media;
+    try {
+      media = await ensureWhatsAppMedia(input, origMime);
+    } catch (e) {
+      return Response.json(
+        { error: e instanceof Error ? e.message : "Unsupported file" },
+        { status: 400 }
+      );
+    }
+    const { buffer, mime } = media;
+    const kind: "image" | "video" = mime.startsWith("video/") ? "video" : "image";
+
+    if (buffer.length > WA_MAX_BYTES) {
+      return Response.json(
+        { error: "File exceeds WhatsApp's 16 MB limit after conversion" },
+        { status: 400 }
+      );
+    }
+
+    const ext = mime === "video/mp4" ? "mp4" : mime === "image/jpeg" ? "jpg" : "bin";
+    const mediaId = await uploadMedia(buffer, mime, `upload.${ext}`);
 
     // Cache locally so the web preview is instant (no round-trip download).
-    await fs.mkdir(DIR, { recursive: true });
-    await fs.writeFile(path.join(DIR, mediaId), Buffer.from(bytes));
-    await fs.writeFile(path.join(DIR, `${mediaId}.meta`), mime);
+    await writeCachedMedia(mediaId, buffer, mime);
 
     const apiRes = await sendMedia(to, kind, mediaId, caption || undefined);
     const waMessageId = apiRes?.messages?.[0]?.id ?? null;

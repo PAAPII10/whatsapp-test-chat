@@ -104,7 +104,7 @@ export async function downloadMedia(
 
 /** Upload media to WhatsApp; returns a media id usable in a message. */
 export async function uploadMedia(
-  bytes: ArrayBuffer,
+  bytes: ArrayBuffer | Uint8Array,
   mimeType: string,
   filename: string
 ): Promise<string> {
@@ -112,7 +112,7 @@ export async function uploadMedia(
   const form = new FormData();
   form.append("messaging_product", "whatsapp");
   form.append("type", mimeType);
-  form.append("file", new Blob([bytes], { type: mimeType }), filename);
+  form.append("file", new Blob([bytes as BlobPart], { type: mimeType }), filename);
   const res = await fetch(`${GRAPH}/${phoneNumberId}/media`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` }, // do NOT set Content-Type — fetch adds the boundary

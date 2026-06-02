@@ -1,5 +1,12 @@
 import { addMessage, updateStatus } from "@/lib/store";
 import { emitChange } from "@/lib/events";
+import { ensureMediaCached } from "@/lib/media-cache";
+
+// Fire-and-forget: warm the local media cache so the image/video is ready by the
+// time the agent opens the chat (avoids the empty-then-pop-in render).
+function precache(mediaId: string | null) {
+  if (mediaId) ensureMediaCached(mediaId).catch((e) => console.error("precache failed:", e));
+}
 
 // Webhook verification: Meta sends a GET with a challenge when you save the
 // callback URL in the App dashboard. Echo back hub.challenge if the token matches.
@@ -107,6 +114,7 @@ export async function POST(request: Request) {
             waMessageId: message.id,
             timestamp: message.timestamp ? Number(message.timestamp) * 1000 : Date.now(),
           });
+          precache(media.mediaId);
           // We do NOT mark as read here — receipts are sent only when the agent
           // opens the conversation on the web (see /api/read).
           emitChange({ type: "message", waId: digits(message.from) });
@@ -135,6 +143,7 @@ export async function POST(request: Request) {
             status: "sent",
             timestamp: echo.timestamp ? Number(echo.timestamp) * 1000 : Date.now(),
           });
+          precache(media.mediaId);
           emitChange({ type: "message", waId });
         }
 
@@ -164,6 +173,7 @@ export async function POST(request: Request) {
                 read: true,
                 timestamp: m.timestamp ? Number(m.timestamp) * 1000 : Date.now(),
               });
+              precache(media.mediaId);
               importedHistory = true;
             }
           }

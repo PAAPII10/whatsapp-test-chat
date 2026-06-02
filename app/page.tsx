@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type { Conversation, Message } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,8 +22,32 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { useDropzone } from "react-dropzone";
-import { Paperclip } from "lucide-react";
+import { Paperclip, Plus, Loader2, X, Trash2, ZoomIn, ZoomOut, Maximize } from "lucide-react";
+import { TransformWrapper, TransformComponent } from "react-zoom-pan-pinch";
+
+interface PendingMedia {
+  id: string;
+  file: File;
+  url: string;
+  caption: string;
+  kind: "image" | "video";
+}
+
+// Keep the OS file picker broad so any image/video (incl. .mov/.heic) is
+// selectable — the server transcodes unsupported formats before sending.
+const DROPZONE_ACCEPT = {
+  "image/*": [],
+  "video/*": [],
+};
+const UNSUPPORTED_MSG = "Only images and videos can be sent.";
 
 // Safety-net poll in case the SSE connection drops; SSE drives instant updates.
 const FALLBACK_POLL_MS = 12000;
@@ -29,6 +60,7 @@ export default function Home() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showNew, setShowNew] = useState(false);
+  const [lightbox, setLightbox] = useState<string | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const lastTypingRef = useRef(0);
   const activeIdRef = useRef<string | null>(null);
@@ -109,11 +141,19 @@ export default function Home() {
     return () => clearInterval(t);
   }, [loadConversations, loadThread]);
 
-  // Auto-scroll to newest.
+  // Auto-scroll to the bottom on a conversation switch / first load, and when
+  // a genuinely new message arrives. A plain refresh (SSE/poll re-fetching the
+  // same messages) reassigns the array but doesn't change its last id, so we
+  // leave the scroll position alone and don't yank the user down while reading.
+  const lastSeenRef = useRef<{ id: string | null; len: number }>({ id: null, len: 0 });
   useEffect(() => {
-    if (threadRef.current) {
-      threadRef.current.scrollTop = threadRef.current.scrollHeight;
-    }
+    const el = threadRef.current;
+    if (!el) return;
+    const lastId = messages.length ? messages[messages.length - 1].id : null;
+    const prev = lastSeenRef.current;
+    const isNew = prev.id !== lastId || messages.length > prev.len;
+    lastSeenRef.current = { id: lastId, len: messages.length };
+    if (isNew) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
   async function sendMessage() {
@@ -137,43 +177,93 @@ export default function Home() {
     }
   }
 
-  async function uploadFile(file: File) {
-    if (!activeId || !file) return;
-    setSending(true);
+  // Staged media awaiting review/captioning before send.
+  const [pending, setPending] = useState<PendingMedia[]>([]);
+  const [mediaProgress, setMediaProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const addFiles = useCallback((files: File[]) => {
+    // Accept any image/video — the server transcodes unsupported formats
+    // (.mov -> mp4, .heic -> jpeg) before sending to WhatsApp.
+    const media = files.filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/"));
+    const rejected = files.filter((f) => !media.includes(f));
+    if (rejected.length) {
+      setError(`${rejected.map((f) => f.name).join(", ")}: ${UNSUPPORTED_MSG}`);
+    }
+    const items = media.map<PendingMedia>((f) => ({
+      id: crypto.randomUUID(),
+      file: f,
+      url: URL.createObjectURL(f),
+      caption: "",
+      kind: f.type.startsWith("video/") ? "video" : "image",
+    }));
+    if (items.length) setPending((p) => [...p, ...items]);
+  }, []);
+
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
+    accept: DROPZONE_ACCEPT,
+    multiple: true,
+    noClick: true,
+    noKeyboard: true,
+    onDrop: (accepted, rejections) => {
+      addFiles(accepted);
+      if (rejections.length) {
+        setError(`${rejections.map((r) => r.file.name).join(", ")}: ${UNSUPPORTED_MSG}`);
+      }
+    },
+  });
+
+  async function sendAllMedia() {
+    if (!activeId || pending.length === 0) return;
     setError(null);
+    setMediaProgress({ done: 0, total: pending.length });
     try {
-      const fd = new FormData();
-      fd.append("to", activeId);
-      fd.append("file", file);
-      if (draft.trim()) fd.append("caption", draft.trim());
-      const res = await fetch("/api/send-media", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to send media");
-      setDraft("");
-      setMessages((m) => [...m, data.message]);
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i];
+        const fd = new FormData();
+        fd.append("to", activeId);
+        fd.append("file", item.file);
+        if (item.caption.trim()) fd.append("caption", item.caption.trim());
+        const res = await fetch("/api/send-media", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to send media");
+        setMessages((m) => [...m, data.message]);
+        setMediaProgress({ done: i + 1, total: pending.length });
+      }
+      pending.forEach((p) => URL.revokeObjectURL(p.url));
+      setPending([]);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to send media");
     } finally {
-      setSending(false);
+      setMediaProgress(null);
     }
   }
 
-  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
-    accept: { "image/*": [], "video/*": [] },
-    multiple: false,
-    noClick: true,
-    noKeyboard: true,
-    onDrop: (accepted) => {
-      if (accepted[0]) uploadFile(accepted[0]);
-    },
-  });
+  function cancelMedia() {
+    pending.forEach((p) => URL.revokeObjectURL(p.url));
+    setPending([]);
+  }
+
+  async function handleDelete(id: string) {
+    if (
+      !confirm(
+        "Delete this message? It stays on the recipient's WhatsApp — this only removes it from this app."
+      )
+    )
+      return;
+    setMessages((m) => m.filter((x) => x.id !== id));
+    try {
+      await fetch(`/api/messages?id=${id}`, { method: "DELETE" });
+    } catch {
+      // next refresh will restore it if the server delete failed
+    }
+  }
 
   const active = conversations.find((c) => c.waId === activeId);
 
   return (
     <div className="grid h-screen grid-cols-[360px_1fr] bg-wa-bg text-wa-text">
       {/* Sidebar */}
-      <aside className="flex flex-col border-r border-wa-border bg-wa-sidebar">
+      <aside className="flex min-h-0 flex-col overflow-hidden border-r border-wa-border bg-wa-sidebar">
         <div className="flex items-center justify-between bg-wa-panel px-4 py-3.5">
           <span className="text-lg font-semibold">Chats</span>
           <Button
@@ -185,7 +275,7 @@ export default function Home() {
           </Button>
         </div>
 
-        <div className="flex-1 overflow-y-auto">
+        <ScrollArea className="flex-1">
           {conversations.length === 0 && (
             <p className="p-5 text-sm leading-relaxed text-wa-dim">
               No conversations yet. Tap <b>+ New</b> to initiate one with a template.
@@ -236,11 +326,11 @@ export default function Home() {
               </div>
             </button>
           ))}
-        </div>
+        </ScrollArea>
       </aside>
 
       {/* Chat panel */}
-      <main className="flex flex-col bg-wa-bg">
+      <main className="flex min-h-0 flex-col overflow-hidden bg-wa-bg">
         {!activeId ? (
           <div className="grid flex-1 place-items-center text-center text-wa-dim">
             <div>
@@ -249,7 +339,7 @@ export default function Home() {
             </div>
           </div>
         ) : (
-          <div {...getRootProps()} className="relative flex flex-1 flex-col">
+          <div {...getRootProps()} className="relative flex min-h-0 flex-1 flex-col">
             <input {...getInputProps()} />
             {isDragActive && (
               <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-4 border-dashed border-wa-green bg-wa-bg/85 text-lg font-medium text-wa-green">
@@ -268,11 +358,18 @@ export default function Home() {
               </div>
             </header>
 
-            <div ref={threadRef} className="flex flex-1 flex-col gap-1.5 overflow-y-auto px-4 py-5">
-              {messages.map((m) => (
-                <MessageBubble key={m.id} m={m} />
-              ))}
-            </div>
+            <ScrollArea viewportRef={threadRef} className="min-h-0 flex-1">
+              <div className="flex flex-col gap-1.5 px-4 py-5">
+                {messages.map((m) => (
+                  <MessageBubble
+                    key={m.id}
+                    m={m}
+                    onDelete={handleDelete}
+                    onPreview={setLightbox}
+                  />
+                ))}
+              </div>
+            </ScrollArea>
 
             {error && (
               <div className="bg-destructive/20 px-4 py-2 text-sm text-red-300">{error}</div>
@@ -321,6 +418,17 @@ export default function Home() {
           setActiveId(waId);
         }}
       />
+
+      <MediaComposer
+        items={pending}
+        setItems={setPending}
+        onAddMore={open}
+        onSend={sendAllMedia}
+        onCancel={cancelMedia}
+        progress={mediaProgress}
+      />
+
+      {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
     </div>
   );
 }
@@ -408,6 +516,255 @@ function NewChatModal({
   );
 }
 
+function MediaComposer({
+  items,
+  setItems,
+  onAddMore,
+  onSend,
+  onCancel,
+  progress,
+}: {
+  items: PendingMedia[];
+  setItems: Dispatch<SetStateAction<PendingMedia[]>>;
+  onAddMore: () => void;
+  onSend: () => void;
+  onCancel: () => void;
+  progress: { done: number; total: number } | null;
+}) {
+  const [idx, setIdx] = useState(0);
+  const sending = progress !== null;
+  const open = items.length > 0;
+  const current = items[Math.min(idx, items.length - 1)];
+
+  useEffect(() => {
+    if (idx > items.length - 1) setIdx(Math.max(0, items.length - 1));
+  }, [items.length, idx]);
+
+  const updateCaption = (id: string, caption: string) =>
+    setItems((prev) => prev.map((p) => (p.id === id ? { ...p, caption } : p)));
+
+  const removeItem = (id: string) =>
+    setItems((prev) => {
+      const it = prev.find((p) => p.id === id);
+      if (it) URL.revokeObjectURL(it.url);
+      return prev.filter((p) => p.id !== id);
+    });
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o && !sending) onCancel();
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>
+            Send {items.length} {items.length === 1 ? "file" : "files"}
+          </DialogTitle>
+        </DialogHeader>
+
+        {current && (
+          <div className="flex flex-col gap-3">
+            <div className="flex h-64 items-center justify-center overflow-hidden rounded-md bg-black/40">
+              {current.kind === "image" ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={current.url} alt="" className="max-h-64 max-w-full object-contain" />
+              ) : (
+                <video src={current.url} controls className="max-h-64 max-w-full" />
+              )}
+            </div>
+
+            <Input
+              value={current.caption}
+              onChange={(e) => updateCaption(current.id, e.target.value)}
+              placeholder="Add a caption…"
+              disabled={sending}
+            />
+
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {items.map((it, i) => (
+                <div key={it.id} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIdx(i)}
+                    className={cn(
+                      "h-14 w-14 overflow-hidden rounded-md border-2",
+                      i === idx ? "border-wa-green" : "border-transparent opacity-70"
+                    )}
+                  >
+                    {it.kind === "image" ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={it.url} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      <video src={it.url} className="h-full w-full object-cover" />
+                    )}
+                  </button>
+                  {!sending && (
+                    <button
+                      type="button"
+                      onClick={() => removeItem(it.id)}
+                      className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-red-500 text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={onAddMore}
+                disabled={sending}
+                className="flex h-14 w-14 shrink-0 items-center justify-center rounded-md border-2 border-dashed border-wa-dim text-wa-dim hover:border-wa-green hover:text-wa-green"
+              >
+                <Plus className="h-5 w-5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onCancel} disabled={sending}>
+            Cancel
+          </Button>
+          <Button
+            onClick={onSend}
+            disabled={sending || items.length === 0}
+            className="bg-wa-green text-white hover:bg-wa-green/90"
+          >
+            {sending ? (
+              <>
+                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                Sending {progress.done}/{progress.total}…
+              </>
+            ) : (
+              `Send ${items.length}`
+            )}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function MediaImage({ src, alt, onClick }: { src: string; alt: string; onClick?: () => void }) {
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <div className="flex h-32 w-48 items-center justify-center rounded-md bg-black/30 text-xs text-wa-dim">
+        Image unavailable
+      </div>
+    );
+  }
+  return (
+    <div className="relative min-h-[120px] min-w-[120px]">
+      {!loaded && (
+        <div className="absolute inset-0 flex items-center justify-center rounded-md bg-black/30">
+          <Loader2 className="h-6 w-6 animate-spin text-wa-dim" />
+        </div>
+      )}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={src}
+        alt={alt}
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+        onClick={onClick}
+        className={cn(
+          "max-h-80 w-full rounded-md object-cover transition-opacity",
+          loaded ? "opacity-100" : "opacity-0",
+          onClick && "cursor-zoom-in"
+        )}
+      />
+    </div>
+  );
+}
+
+function MediaVideo({ src }: { src: string }) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div className="relative min-h-[140px] min-w-[160px]">
+      {!loaded && (
+        <div className="absolute inset-0 flex items-center justify-center rounded-md bg-black/30">
+          <Loader2 className="h-6 w-6 animate-spin text-wa-dim" />
+        </div>
+      )}
+      <video
+        src={src}
+        controls
+        onLoadedData={() => setLoaded(true)}
+        className="max-h-80 w-full rounded-md"
+      />
+    </div>
+  );
+}
+
+// Full-screen image preview with zoom (wheel / buttons / double-click / pinch)
+// and drag-to-pan once zoomed in.
+function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const btn =
+    "flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur transition-colors hover:bg-white/20";
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/90">
+      <TransformWrapper
+        initialScale={1}
+        minScale={1}
+        maxScale={8}
+        centerOnInit
+        doubleClick={{ mode: "toggle", step: 2 }}
+        wheel={{ step: 0.2 }}
+      >
+        {({ zoomIn, zoomOut, resetTransform }) => (
+          <>
+            <div className="absolute right-4 top-4 z-10 flex gap-2">
+              <button type="button" onClick={() => zoomIn()} title="Zoom in" className={btn}>
+                <ZoomIn className="h-5 w-5" />
+              </button>
+              <button type="button" onClick={() => zoomOut()} title="Zoom out" className={btn}>
+                <ZoomOut className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => resetTransform()}
+                title="Reset"
+                className={btn}
+              >
+                <Maximize className="h-5 w-5" />
+              </button>
+              <button type="button" onClick={onClose} title="Close" className={btn}>
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <TransformComponent
+              wrapperClass="!h-screen !w-screen"
+              contentClass="!h-screen !w-screen flex items-center justify-center"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={src}
+                alt=""
+                className="max-h-[92vh] max-w-[92vw] select-none object-contain"
+                draggable={false}
+              />
+            </TransformComponent>
+          </>
+        )}
+      </TransformWrapper>
+    </div>
+  );
+}
+
 function previewText(c: Conversation): string {
   if (c.lastText) return c.lastText;
   if (c.lastType === "image") return "📷 Photo";
@@ -415,7 +772,15 @@ function previewText(c: Conversation): string {
   return "";
 }
 
-function MessageBubble({ m }: { m: Message }) {
+function MessageBubble({
+  m,
+  onDelete,
+  onPreview,
+}: {
+  m: Message;
+  onDelete: (id: string) => void;
+  onPreview: (src: string) => void;
+}) {
   const isMedia = (m.type === "image" || m.type === "video") && !!m.mediaId;
   const meta = (
     <span className="flex items-center gap-1 whitespace-nowrap text-[10px] text-wa-dim">
@@ -424,42 +789,60 @@ function MessageBubble({ m }: { m: Message }) {
     </span>
   );
 
-  if (isMedia) {
-    return (
-      <div
-        className={cn(
-          "max-w-[300px] overflow-hidden rounded-lg p-1 shadow-sm",
-          m.direction === "out" ? "self-end bg-wa-bubble" : "self-start bg-wa-panel"
-        )}
-      >
-        {m.type === "image" ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={`/api/media/${m.mediaId}`}
-            alt={m.text || "image"}
-            className="max-h-80 w-full rounded-md object-cover"
-          />
-        ) : (
-          <video src={`/api/media/${m.mediaId}`} controls className="max-h-80 w-full rounded-md" />
-        )}
-        {m.text && (
-          <div className="whitespace-pre-wrap break-words px-1.5 pt-1 text-sm">{m.text}</div>
-        )}
-        <div className="flex justify-end px-1.5 pb-0.5 pt-1">{meta}</div>
-      </div>
-    );
-  }
-
-  return (
+  const bubble = isMedia ? (
     <div
       className={cn(
-        "relative max-w-[65%] rounded-lg py-1.5 pl-2.5 text-sm leading-snug shadow-sm",
-        m.direction === "out" ? "self-end bg-wa-bubble pr-[4.5rem]" : "self-start bg-wa-panel pr-12"
+        "max-w-[300px] overflow-hidden rounded-lg p-1 shadow-sm",
+        m.direction === "out" ? "bg-wa-bubble" : "bg-wa-panel"
+      )}
+    >
+      {m.type === "image" ? (
+        <MediaImage
+          src={`/api/media/${m.mediaId}`}
+          alt={m.text || "image"}
+          onClick={() => onPreview(`/api/media/${m.mediaId}`)}
+        />
+      ) : (
+        <MediaVideo src={`/api/media/${m.mediaId}`} />
+      )}
+      {m.text && (
+        <div className="whitespace-pre-wrap break-words px-1.5 pt-1 text-sm">{m.text}</div>
+      )}
+      <div className="flex justify-end px-1.5 pb-0.5 pt-1">{meta}</div>
+    </div>
+  ) : (
+    <div
+      className={cn(
+        "relative rounded-lg py-1.5 pl-2.5 text-sm leading-snug shadow-sm",
+        m.direction === "out" ? "bg-wa-bubble pr-[4.5rem]" : "bg-wa-panel pr-12"
       )}
     >
       <span className="whitespace-pre-wrap break-words">{m.text}</span>
       <span className="absolute bottom-1 right-2">{meta}</span>
     </div>
+  );
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger
+        render={
+          <div
+            className={cn(
+              "max-w-[65%]",
+              m.direction === "out" ? "self-end" : "self-start"
+            )}
+          />
+        }
+      >
+        {bubble}
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuItem variant="destructive" onClick={() => onDelete(m.id)}>
+          <Trash2 className="h-4 w-4" />
+          Delete message
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }
 
